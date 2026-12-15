@@ -16,6 +16,9 @@ import {
   Plus,
   RefreshCw,
   Package,
+  Pencil,
+  Save,
+  X,
 } from 'lucide-react';
 
 const APP_PIN = import.meta.env.VITE_APP_PIN || '4321';
@@ -32,6 +35,16 @@ export default function App() {
   const [pendingUploads, setPendingUploads] = useState([]);
   const [movements, setMovements] = useState([]);
   const [loading, setLoading] = useState(false);
+
+  // Inline Edit State
+  const [editingId, setEditingId] = useState(null);
+  const [editForm, setEditForm] = useState({
+    sku: '',
+    name: '',
+    factory_qty: 0,
+    store_qty: 0,
+    low_stock_threshold: 10,
+  });
 
   const [pdfPreviewItems, setPdfPreviewItems] = useState([]);
   const [pdfFilename, setPdfFilename] = useState('');
@@ -93,6 +106,60 @@ export default function App() {
     if (movRes.data) setMovements(movRes.data);
     setLoading(false);
   }
+
+  // Start Editing a Product Row
+  const startEdit = (product) => {
+    setEditingId(product.id);
+    setEditForm({
+      sku: product.sku,
+      name: product.name,
+      factory_qty: product.factory_qty,
+      store_qty: product.store_qty,
+      low_stock_threshold: product.low_stock_threshold ?? 10,
+    });
+  };
+
+  const cancelEdit = () => {
+    setEditingId(null);
+  };
+
+  const saveEdit = async (id) => {
+    setLoading(true);
+    const { error } = await supabase
+      .from('inventory_products')
+      .update({
+        sku: editForm.sku.trim().toUpperCase(),
+        name: editForm.name.trim(),
+        factory_qty: Math.max(0, parseInt(editForm.factory_qty, 10) || 0),
+        store_qty: Math.max(0, parseInt(editForm.store_qty, 10) || 0),
+        low_stock_threshold: Math.max(0, parseInt(editForm.low_stock_threshold, 10) || 0),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id);
+
+    if (error) {
+      alert('Failed to save changes: ' + error.message);
+    } else {
+      setEditingId(null);
+      await fetchAllData();
+    }
+    setLoading(false);
+  };
+
+  const deleteProduct = async (product) => {
+    const ok = window.confirm(
+      `Delete "${product.name}" (${product.sku}) permanently? This also removes its movement history.`
+    );
+    if (!ok) return;
+    setLoading(true);
+    const { error } = await supabase.from('inventory_products').delete().eq('id', product.id);
+    if (error) {
+      alert('Delete failed: ' + error.message);
+    } else {
+      await fetchAllData();
+    }
+    setLoading(false);
+  };
 
   const outOfStockAlerts = products.filter(
     (p) => p.factory_qty === 0 || p.store_qty === 0
@@ -466,48 +533,139 @@ export default function App() {
                       <th className="px-4 py-3 text-right">Store Qty</th>
                       <th className="px-4 py-3 text-right">Total Count</th>
                       <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {products.map((p) => {
-                      const isOOS = p.factory_qty === 0 || p.store_qty === 0;
-                      return (
-                        <tr key={p.id} className={isOOS ? 'bg-red-50/50' : 'hover:bg-slate-50'}>
-                          <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-600">
-                            {p.sku}
-                          </td>
-                          <td className="px-4 py-3 font-medium text-slate-900">{p.name}</td>
-                          <td
-                            className={`px-4 py-3 text-right font-bold ${
-                              p.factory_qty === 0 ? 'text-red-600' : 'text-slate-800'
-                            }`}
-                          >
-                            {p.factory_qty}
-                          </td>
-                          <td
-                            className={`px-4 py-3 text-right font-bold ${
-                              p.store_qty === 0 ? 'text-red-600' : 'text-slate-800'
-                            }`}
-                          >
-                            {p.store_qty}
-                          </td>
-                          <td className="px-4 py-3 text-right font-extrabold text-[#02682F]">
-                            {p.factory_qty + p.store_qty}
-                          </td>
-                          <td className="px-4 py-3">
-                            {isOOS ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-700">
-                                OUT OF STOCK
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">
-                                IN STOCK
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {products.length === 0 ? (
+                      <tr>
+                        <td colSpan="7" className="px-4 py-8 text-center text-slate-400">
+                          No products yet. Add your first product below or upload a stock PDF.
+                        </td>
+                      </tr>
+                    ) : (
+                      products.map((p) => {
+                        const isEditing = editingId === p.id;
+                        const isOOS = p.factory_qty === 0 || p.store_qty === 0;
+
+                        if (isEditing) {
+                          return (
+                            <tr key={p.id} className="bg-emerald-50/70">
+                              <td className="px-3 py-2">
+                                <input
+                                  type="text"
+                                  value={editForm.sku}
+                                  onChange={(e) => setEditForm({ ...editForm, sku: e.target.value })}
+                                  className="w-28 border border-slate-300 rounded px-2 py-1 text-xs font-mono"
+                                />
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="text"
+                                  value={editForm.name}
+                                  onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                                  className="w-full min-w-[160px] border border-slate-300 rounded px-2 py-1 text-xs"
+                                />
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={editForm.factory_qty}
+                                  onChange={(e) =>
+                                    setEditForm({ ...editForm, factory_qty: e.target.value })
+                                  }
+                                  className="w-20 border border-slate-300 rounded px-2 py-1 text-xs text-right font-bold"
+                                />
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={editForm.store_qty}
+                                  onChange={(e) =>
+                                    setEditForm({ ...editForm, store_qty: e.target.value })
+                                  }
+                                  className="w-20 border border-slate-300 rounded px-2 py-1 text-xs text-right font-bold"
+                                />
+                              </td>
+                              <td className="px-3 py-2 text-right font-bold text-[#02682F]">
+                                {(parseInt(editForm.factory_qty, 10) || 0) +
+                                  (parseInt(editForm.store_qty, 10) || 0)}
+                              </td>
+                              <td className="px-3 py-2 text-xs text-slate-500">Editing...</td>
+                              <td className="px-3 py-2 text-right whitespace-nowrap">
+                                <button
+                                  onClick={() => saveEdit(p.id)}
+                                  className="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-2.5 py-1 rounded mr-1"
+                                >
+                                  <Save className="w-3.5 h-3.5" /> Save
+                                </button>
+                                <button
+                                  onClick={cancelEdit}
+                                  className="inline-flex items-center gap-1 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-semibold px-2 py-1 rounded"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        return (
+                          <tr key={p.id} className={isOOS ? 'bg-red-50/50' : 'hover:bg-slate-50'}>
+                            <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-600">
+                              {p.sku}
+                            </td>
+                            <td className="px-4 py-3 font-medium text-slate-900">{p.name}</td>
+                            <td
+                              className={`px-4 py-3 text-right font-bold ${
+                                p.factory_qty === 0 ? 'text-red-600' : 'text-slate-800'
+                              }`}
+                            >
+                              {p.factory_qty}
+                            </td>
+                            <td
+                              className={`px-4 py-3 text-right font-bold ${
+                                p.store_qty === 0 ? 'text-red-600' : 'text-slate-800'
+                              }`}
+                            >
+                              {p.store_qty}
+                            </td>
+                            <td className="px-4 py-3 text-right font-extrabold text-[#02682F]">
+                              {p.factory_qty + p.store_qty}
+                            </td>
+                            <td className="px-4 py-3">
+                              {isOOS ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-700">
+                                  OUT OF STOCK
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">
+                                  IN STOCK
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                              <button
+                                onClick={() => startEdit(p)}
+                                className="inline-flex items-center gap-1 text-blue-600 hover:bg-blue-50 text-xs font-semibold px-2 py-1 rounded mr-1"
+                                title="Edit Product & Stock"
+                              >
+                                <Pencil className="w-3.5 h-3.5" /> Edit
+                              </button>
+                              <button
+                                onClick={() => deleteProduct(p)}
+                                className="inline-flex items-center gap-1 text-red-600 hover:bg-red-50 text-xs font-semibold px-2 py-1 rounded"
+                                title="Delete Product"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                 </table>
               </div>
