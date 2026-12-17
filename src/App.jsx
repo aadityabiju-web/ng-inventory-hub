@@ -19,6 +19,7 @@ import {
   Pencil,
   Save,
   X,
+  RotateCcw,
 } from 'lucide-react';
 
 const APP_PIN = import.meta.env.VITE_APP_PIN || '4321';
@@ -157,6 +158,121 @@ export default function App() {
       alert('Delete failed: ' + error.message);
     } else {
       await fetchAllData();
+    }
+    setLoading(false);
+  };
+
+  // Undo & Delete a Movement Entry (Reverses stock count automatically)
+  const handleUndoMovement = async (movement) => {
+    const actionLabel =
+      movement.movement_type === 'RECEIVED'
+        ? `subtract ${movement.qty} from`
+        : `add ${movement.qty} back to`;
+
+    const ok = window.confirm(
+      `Undo this entry for "${movement.product_name}"?
+
+This will ${actionLabel} ${movement.location} stock and delete the log entry.`
+    );
+    if (!ok) return;
+
+    setLoading(true);
+    try {
+      // Find the product by product_id or fallback to sku
+      let { data: prod } = await supabase
+        .from('inventory_products')
+        .select('*')
+        .eq('id', movement.product_id)
+        .maybeSingle();
+
+      if (!prod && movement.sku) {
+        const res = await supabase
+          .from('inventory_products')
+          .select('*')
+          .eq('sku', movement.sku)
+          .maybeSingle();
+        prod = res.data;
+      }
+
+      if (prod) {
+        const delta = movement.movement_type === 'RECEIVED' ? -movement.qty : movement.qty;
+        const updateFields =
+          movement.location === 'FACTORY'
+            ? {
+                factory_qty: Math.max(0, prod.factory_qty + delta),
+                updated_at: new Date().toISOString(),
+              }
+            : {
+                store_qty: Math.max(0, prod.store_qty + delta),
+                updated_at: new Date().toISOString(),
+              };
+
+        const { error: updErr } = await supabase
+          .from('inventory_products')
+          .update(updateFields)
+          .eq('id', prod.id);
+        if (updErr) throw updErr;
+      }
+
+      const { error: delErr } = await supabase
+        .from('stock_movements')
+        .delete()
+        .eq('id', movement.id);
+      if (delErr) throw delErr;
+
+      await fetchAllData();
+    } catch (err) {
+      alert('Undo failed: ' + err.message);
+    }
+    setLoading(false);
+  };
+
+  // Clear All Movement Logs (keeps current product stock counts)
+  const handleClearMovementLog = async () => {
+    const ok = window.confirm(
+      'Clear all movement history logs? Your current product stock counts will NOT be changed.'
+    );
+    if (!ok) return;
+    setLoading(true);
+    const { error } = await supabase
+      .from('stock_movements')
+      .delete()
+      .neq('id', '00000000-0000-0000-0000-000000000000');
+    if (error) {
+      alert('Failed to clear logs: ' + error.message);
+    } else {
+      await fetchAllData();
+    }
+    setLoading(false);
+  };
+
+  // Clear ALL Warehouse Data (Products, Pending Uploads, and Movements)
+  const handleClearAllData = async () => {
+    const first = window.confirm(
+      'WARNING: This will permanently delete ALL products, ALL pending PDF approvals, and ALL movement logs. Continue?'
+    );
+    if (!first) return;
+    const second = window.prompt('Type CLEAR to confirm wiping all warehouse data:');
+    if (second !== 'CLEAR') return;
+
+    setLoading(true);
+    try {
+      await supabase
+        .from('stock_movements')
+        .delete()
+        .neq('id', '00000000-0000-0000-0000-000000000000');
+      await supabase
+        .from('pending_stock_uploads')
+        .delete()
+        .neq('id', '00000000-0000-0000-0000-000000000000');
+      await supabase
+        .from('inventory_products')
+        .delete()
+        .neq('id', '00000000-0000-0000-0000-000000000000');
+      await fetchAllData();
+      alert('All warehouse data has been cleared.');
+    } catch (err) {
+      alert('Error clearing data: ' + err.message);
     }
     setLoading(false);
   };
@@ -520,8 +636,16 @@ export default function App() {
           <div className="space-y-6">
             <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-bold text-slate-800">Complete Product Inventory</h2>
-                <span className="text-xs text-slate-500">{products.length} SKUs tracked</span>
+                <div className="flex items-center gap-3">
+                  <h2 className="font-bold text-slate-800">Complete Product Inventory</h2>
+                  <span className="text-xs text-slate-500">{products.length} SKUs tracked</span>
+                </div>
+                <button
+                  onClick={handleClearAllData}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 border border-red-200 px-3 py-1.5 rounded-lg transition"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Clear All Data
+                </button>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm text-left">
@@ -1031,13 +1155,23 @@ export default function App() {
 
         {activeTab === 'ledger' && (
           <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex justify-between items-center">
-              <h2 className="font-bold text-slate-800">
-                Rolling 1-Month Stock History (Received, Dispatched &amp; Damaged)
-              </h2>
-              <span className="text-xs text-slate-500">
-                {movements.length} records (last 30 days)
-              </span>
+            <div className="p-4 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2">
+              <div>
+                <h2 className="font-bold text-slate-800">
+                  Rolling 1-Month Stock History (Received, Dispatched &amp; Damaged)
+                </h2>
+                <span className="text-xs text-slate-500">
+                  {movements.length} records (last 30 days) — click Undo to reverse a wrong entry
+                </span>
+              </div>
+              {movements.length > 0 && (
+                <button
+                  onClick={handleClearMovementLog}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 border border-red-200 px-3 py-1.5 rounded-lg transition"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Clear History Log
+                </button>
+              )}
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm text-left">
@@ -1049,40 +1183,58 @@ export default function App() {
                     <th className="px-4 py-3">Product</th>
                     <th className="px-4 py-3 text-right">Qty</th>
                     <th className="px-4 py-3">Note / Reference</th>
+                    <th className="px-4 py-3 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {movements.map((m) => (
-                    <tr key={m.id} className="hover:bg-slate-50">
-                      <td className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
-                        {new Date(m.created_at).toLocaleString('en-IN')}
+                  {movements.length === 0 ? (
+                    <tr>
+                      <td colSpan="7" className="px-4 py-8 text-center text-slate-400">
+                        No stock movements recorded in the last 30 days.
                       </td>
-                      <td className="px-4 py-3">
-                        {m.movement_type === 'RECEIVED' && (
-                          <span className="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">
-                            RECEIVED (+)
-                          </span>
-                        )}
-                        {m.movement_type === 'DISPATCHED_SALE' && (
-                          <span className="px-2 py-0.5 rounded text-xs font-semibold bg-blue-100 text-blue-800">
-                            DISPATCHED (-)
-                          </span>
-                        )}
-                        {m.movement_type === 'DAMAGE' && (
-                          <span className="px-2 py-0.5 rounded text-xs font-semibold bg-red-100 text-red-800">
-                            DAMAGED (-)
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 font-semibold text-xs">{m.location}</td>
-                      <td className="px-4 py-3 font-medium">
-                        {m.product_name}{' '}
-                        <span className="text-xs text-slate-400 font-mono">({m.sku})</span>
-                      </td>
-                      <td className="px-4 py-3 text-right font-bold">{m.qty}</td>
-                      <td className="px-4 py-3 text-xs text-slate-500">{m.reference_note}</td>
                     </tr>
-                  ))}
+                  ) : (
+                    movements.map((m) => (
+                      <tr key={m.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
+                          {new Date(m.created_at).toLocaleString('en-IN')}
+                        </td>
+                        <td className="px-4 py-3">
+                          {m.movement_type === 'RECEIVED' && (
+                            <span className="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">
+                              RECEIVED (+)
+                            </span>
+                          )}
+                          {m.movement_type === 'DISPATCHED_SALE' && (
+                            <span className="px-2 py-0.5 rounded text-xs font-semibold bg-blue-100 text-blue-800">
+                              DISPATCHED (-)
+                            </span>
+                          )}
+                          {m.movement_type === 'DAMAGE' && (
+                            <span className="px-2 py-0.5 rounded text-xs font-semibold bg-red-100 text-red-800">
+                              DAMAGED (-)
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-semibold text-xs">{m.location}</td>
+                        <td className="px-4 py-3 font-medium">
+                          {m.product_name}{' '}
+                          <span className="text-xs text-slate-400 font-mono">({m.sku})</span>
+                        </td>
+                        <td className="px-4 py-3 text-right font-bold">{m.qty}</td>
+                        <td className="px-4 py-3 text-xs text-slate-500">{m.reference_note}</td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <button
+                            onClick={() => handleUndoMovement(m)}
+                            className="inline-flex items-center gap-1 text-red-600 hover:bg-red-50 border border-red-200 text-xs font-semibold px-2.5 py-1 rounded-md transition"
+                            title="Reverse stock count and delete this entry"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" /> Undo
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
