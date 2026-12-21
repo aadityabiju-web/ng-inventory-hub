@@ -20,16 +20,110 @@ import {
   Save,
   X,
   RotateCcw,
+  Sparkles,
+  Image as ImageIcon,
 } from 'lucide-react';
 
 const APP_PIN = import.meta.env.VITE_APP_PIN || '4321';
 
+// Compress large phone photos so they upload fast and stay under Vercel's 4.5MB limit
+function compressImageToBase64(file, maxWidth = 1600, quality = 0.82) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image file'));
+    reader.onload = () => {
+      const img = new window.Image();
+      img.onerror = () => reject(new Error('Invalid image file'));
+      img.onload = () => {
+        let { width, height } = img;
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        resolve({
+          base64: dataUrl.split(',')[1],
+          mimeType: 'image/jpeg',
+          previewUrl: dataUrl,
+        });
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      resolve(dataUrl.split(',')[1]);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+
+// Helper functions for Company, Location Tracking (N/A), and Per-Location Thresholds
+function getCompany(p) {
+  if (p.company) return p.company;
+  return (p.sku || '').toUpperCase().startsWith('KY-') ? 'KYARI' : 'NG';
+}
+
+function isFactoryTracked(p) {
+  return p.track_factory !== false;
+}
+
+function isStoreTracked(p) {
+  if (getCompany(p) === 'KYARI') return false;
+  return p.track_store !== false;
+}
+
+function getFactoryMin(p) {
+  return p.factory_low_threshold ?? p.low_stock_threshold ?? 10;
+}
+
+function getStoreMin(p) {
+  return p.store_low_threshold ?? p.low_stock_threshold ?? 10;
+}
+
+function getStockStatus(p) {
+  const fTracked = isFactoryTracked(p);
+  const sTracked = isStoreTracked(p);
+  const fMin = getFactoryMin(p);
+  const sMin = getStoreMin(p);
+
+  const factoryOOS = fTracked && p.factory_qty === 0;
+  const storeOOS = sTracked && p.store_qty === 0;
+  const factoryLow = fTracked && p.factory_qty > 0 && p.factory_qty <= fMin;
+  const storeLow = sTracked && p.store_qty > 0 && p.store_qty <= sMin;
+
+  return {
+    fTracked,
+    sTracked,
+    fMin,
+    sMin,
+    factoryOOS,
+    storeOOS,
+    factoryLow,
+    storeLow,
+    isOOS: factoryOOS || storeOOS,
+    isLow: !factoryOOS && !storeOOS && (factoryLow || storeLow),
+  };
+}
+
 export default function App() {
-  const [authenticated, setAuthenticated] = useState(
-    () => sessionStorage.getItem('ng_inv_auth') === 'true'
-  );
-  const [pinInput, setPinInput] = useState('');
-  const [pinError, setPinError] = useState('');
+  // Upload confirmation code modal state (app is open to everyone; code only required to confirm upload)
+  const [showUploadCodeModal, setShowUploadCodeModal] = useState(false);
+  const [uploadCodeInput, setUploadCodeInput] = useState('');
+  const [uploadCodeError, setUploadCodeError] = useState('');
 
   const [activeTab, setActiveTab] = useState('dashboard');
   const [products, setProducts] = useState([]);
@@ -37,23 +131,36 @@ export default function App() {
   const [movements, setMovements] = useState([]);
   const [loading, setLoading] = useState(false);
 
+  const [companyFilter, setCompanyFilter] = useState('ALL');
+
   // Inline Edit State
   const [editingId, setEditingId] = useState(null);
   const [editForm, setEditForm] = useState({
+    company: 'NG',
     sku: '',
     name: '',
+    track_factory: true,
+    track_store: true,
     factory_qty: 0,
     store_qty: 0,
-    low_stock_threshold: 10,
+    factory_low_threshold: 10,
+    store_low_threshold: 10,
   });
 
+  // Upload (Photo or PDF) State
   const [pdfPreviewItems, setPdfPreviewItems] = useState([]);
   const [pdfFilename, setPdfFilename] = useState('');
+  const [uploadedImagePreview, setUploadedImagePreview] = useState('');
   const [rawPdfText, setRawPdfText] = useState('');
+  const [parsingStatus, setParsingStatus] = useState('');
 
+  const [newCompany, setNewCompany] = useState('NG');
   const [newSku, setNewSku] = useState('');
   const [newName, setNewName] = useState('');
-  const [newThreshold, setNewThreshold] = useState(10);
+  const [newTrackFactory, setNewTrackFactory] = useState(true);
+  const [newTrackStore, setNewTrackStore] = useState(true);
+  const [newFactoryMin, setNewFactoryMin] = useState(10);
+  const [newStoreMin, setNewStoreMin] = useState(10);
 
   const [selectedProductId, setSelectedProductId] = useState('');
   const [selectedLocation, setSelectedLocation] = useState('STORE');
@@ -61,22 +168,8 @@ export default function App() {
   const [actionNote, setActionNote] = useState('');
 
   useEffect(() => {
-    if (authenticated) {
-      fetchAllData();
-    }
-  }, [authenticated]);
-
-  const handlePinSubmit = (e) => {
-    e.preventDefault();
-    if (pinInput.trim() === APP_PIN) {
-      sessionStorage.setItem('ng_inv_auth', 'true');
-      setAuthenticated(true);
-      setPinError('');
-    } else {
-      setPinError('Incorrect PIN. Try again.');
-      setPinInput('');
-    }
-  };
+    fetchAllData();
+  }, []);
 
   async function fetchAllData() {
     setLoading(true);
@@ -108,32 +201,46 @@ export default function App() {
     setLoading(false);
   }
 
-  // Start Editing a Product Row
+  // Inline Edit Handlers
   const startEdit = (product) => {
+    const comp = getCompany(product);
     setEditingId(product.id);
     setEditForm({
+      company: comp,
       sku: product.sku,
       name: product.name,
+      track_factory: isFactoryTracked(product),
+      track_store: comp === 'KYARI' ? false : isStoreTracked(product),
       factory_qty: product.factory_qty,
       store_qty: product.store_qty,
-      low_stock_threshold: product.low_stock_threshold ?? 10,
+      factory_low_threshold: getFactoryMin(product),
+      store_low_threshold: getStoreMin(product),
     });
   };
 
-  const cancelEdit = () => {
-    setEditingId(null);
-  };
+  const cancelEdit = () => setEditingId(null);
 
   const saveEdit = async (id) => {
     setLoading(true);
+    const isKyari = editForm.company === 'KYARI';
+    const trackFactory = Boolean(editForm.track_factory);
+    const trackStore = isKyari ? false : Boolean(editForm.track_store);
+    const fMin = Math.max(0, parseInt(editForm.factory_low_threshold, 10) || 0);
+    const sMin = Math.max(0, parseInt(editForm.store_low_threshold, 10) || 0);
+
     const { error } = await supabase
       .from('inventory_products')
       .update({
+        company: editForm.company,
         sku: editForm.sku.trim().toUpperCase(),
         name: editForm.name.trim(),
-        factory_qty: Math.max(0, parseInt(editForm.factory_qty, 10) || 0),
-        store_qty: Math.max(0, parseInt(editForm.store_qty, 10) || 0),
-        low_stock_threshold: Math.max(0, parseInt(editForm.low_stock_threshold, 10) || 0),
+        track_factory: trackFactory,
+        track_store: trackStore,
+        factory_qty: trackFactory ? Math.max(0, parseInt(editForm.factory_qty, 10) || 0) : 0,
+        store_qty: trackStore ? Math.max(0, parseInt(editForm.store_qty, 10) || 0) : 0,
+        factory_low_threshold: fMin,
+        store_low_threshold: sMin,
+        low_stock_threshold: fMin,
         updated_at: new Date().toISOString(),
       })
       .eq('id', id);
@@ -162,7 +269,7 @@ export default function App() {
     setLoading(false);
   };
 
-  // Undo & Delete a Movement Entry (Reverses stock count automatically)
+  // Undo Movement Entry
   const handleUndoMovement = async (movement) => {
     const actionLabel =
       movement.movement_type === 'RECEIVED'
@@ -170,15 +277,12 @@ export default function App() {
         : `add ${movement.qty} back to`;
 
     const ok = window.confirm(
-      `Undo this entry for "${movement.product_name}"?
-
-This will ${actionLabel} ${movement.location} stock and delete the log entry.`
+      `Undo this entry for "${movement.product_name}"?\n\nThis will ${actionLabel} ${movement.location} stock and delete the log entry.`
     );
     if (!ok) return;
 
     setLoading(true);
     try {
-      // Find the product by product_id or fallback to sku
       let { data: prod } = await supabase
         .from('inventory_products')
         .select('*')
@@ -227,7 +331,6 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
     setLoading(false);
   };
 
-  // Clear All Movement Logs (keeps current product stock counts)
   const handleClearMovementLog = async () => {
     const ok = window.confirm(
       'Clear all movement history logs? Your current product stock counts will NOT be changed.'
@@ -246,10 +349,9 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
     setLoading(false);
   };
 
-  // Clear ALL Warehouse Data (Products, Pending Uploads, and Movements)
   const handleClearAllData = async () => {
     const first = window.confirm(
-      'WARNING: This will permanently delete ALL products, ALL pending PDF approvals, and ALL movement logs. Continue?'
+      'WARNING: This will permanently delete ALL products, ALL pending approvals, and ALL movement logs. Continue?'
     );
     if (!first) return;
     const second = window.prompt('Type CLEAR to confirm wiping all warehouse data:');
@@ -277,32 +379,139 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
     setLoading(false);
   };
 
-  const outOfStockAlerts = products.filter(
-    (p) => p.factory_qty === 0 || p.store_qty === 0
+  const outOfStockAlerts = products.filter((p) => getStockStatus(p).isOOS);
+  const lowStockAlerts = products.filter((p) => getStockStatus(p).isLow);
+  const filteredProducts = products.filter((p) =>
+    companyFilter === 'ALL' ? true : getCompany(p) === companyFilter
   );
 
-  const handlePdfFileChange = async (e) => {
+  // Upload Photo (JPG/PNG/WEBP) OR PDF -> AI Vision with PDF fallback
+  const handleDocumentUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setPdfFilename(file.name);
-    setLoading(true);
-    try {
-      const { parsedItems, rawText } = await parseStockPdf(file);
-      setPdfPreviewItems(parsedItems);
-      setRawPdfText(rawText);
-    } catch (err) {
-      alert('Failed to read PDF: ' + err.message);
+
+    const isImage = file.type.startsWith('image/');
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+
+    if (!isImage && !isPdf) {
+      alert('Please upload a JPG/PNG image or a PDF file.');
+      return;
     }
-    setLoading(false);
+
+    setPdfFilename(file.name);
+    setPdfPreviewItems([]);
+    setRawPdfText('');
+    setUploadedImagePreview('');
+    setParsingStatus('Reading document with AI Vision...');
+    setLoading(true);
+
+    try {
+      let base64 = '';
+      let mimeType = file.type;
+
+      if (isImage) {
+        const compressed = await compressImageToBase64(file);
+        base64 = compressed.base64;
+        mimeType = compressed.mimeType;
+        setUploadedImagePreview(compressed.previewUrl);
+      } else {
+        base64 = await fileToBase64(file);
+        mimeType = 'application/pdf';
+      }
+
+      const resp = await fetch('/api/parse-po', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileBase64: base64,
+          mimeType,
+          fileName: file.name,
+          existingProducts: products.map((p) => ({ sku: p.sku, name: p.name })),
+        }),
+      });
+
+      const data = await resp.json();
+
+      if (resp.ok && Array.isArray(data.items)) {
+        setPdfPreviewItems(data.items);
+        setParsingStatus(
+          data.items.length > 0
+            ? `AI Vision extracted ${data.items.length} item(s). Review & edit below before queuing.`
+            : 'AI Vision did not find any line items. You can add rows manually below.'
+        );
+      } else {
+        throw new Error(data?.error || 'AI Vision request failed');
+      }
+    } catch (aiErr) {
+      // Fallback to local PDF parser if it was a PDF
+      if (isPdf) {
+        try {
+          const { parsedItems, rawText } = await parseStockPdf(file);
+          setPdfPreviewItems(parsedItems);
+          setRawPdfText(rawText);
+          setParsingStatus(
+            `Used built-in PDF parser (AI Vision note: ${aiErr.message}).`
+          );
+        } catch (pdfErr) {
+          setParsingStatus('');
+          alert('Failed to read PDF: ' + pdfErr.message);
+        }
+      } else {
+        setParsingStatus(`AI Vision error: ${aiErr.message}`);
+        alert(
+          `Could not read image with AI Vision: ${aiErr.message}\n\nMake sure GEMINI_API_KEY is added in Vercel Settings -> Environment Variables and redeployed.`
+        );
+      }
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleQueuePdfBatch = async () => {
-    if (pdfPreviewItems.length === 0) return;
+  const addBlankExtractedRow = () => {
+    setPdfPreviewItems((prev) => [
+      ...prev,
+      { sku: 'NG-NEW', product_name: '', qty: 1 },
+    ]);
+  };
+
+  const removeExtractedRow = (idx) => {
+    setPdfPreviewItems((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleQueuePdfBatch = () => {
+    const validItems = pdfPreviewItems.filter(
+      (it) => it.product_name.trim() && Number(it.qty) > 0
+    );
+    if (validItems.length === 0) {
+      alert('Add at least one valid product and quantity.');
+      return;
+    }
+    setUploadCodeInput('');
+    setUploadCodeError('');
+    setShowUploadCodeModal(true);
+  };
+
+  const confirmUploadWithCode = async (e) => {
+    e.preventDefault();
+    if (uploadCodeInput.trim() !== APP_PIN) {
+      setUploadCodeError('Incorrect confirmation code. Try again.');
+      setUploadCodeInput('');
+      return;
+    }
+
+    setShowUploadCodeModal(false);
+    setUploadCodeInput('');
+    setUploadCodeError('');
+
+    const validItems = pdfPreviewItems.filter(
+      (it) => it.product_name.trim() && Number(it.qty) > 0
+    );
+
     setLoading(true);
-    const rows = pdfPreviewItems.map((item) => ({
-      batch_filename: pdfFilename,
-      sku: item.sku.toUpperCase(),
-      product_name: item.product_name,
+    const rows = validItems.map((item) => ({
+      batch_filename: pdfFilename || 'Manual Upload',
+      sku: (item.sku || 'NG-ITEM').trim().toUpperCase(),
+      product_name: item.product_name.trim(),
       qty: Number(item.qty),
       status: 'PENDING',
     }));
@@ -313,9 +522,11 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
     } else {
       setPdfPreviewItems([]);
       setPdfFilename('');
+      setUploadedImagePreview('');
       setRawPdfText('');
+      setParsingStatus('');
       await fetchAllData();
-      alert('Stock PDF queued for location approval!');
+      alert('Items queued for location approval!');
     }
     setLoading(false);
   };
@@ -370,7 +581,7 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
         location: targetLocation,
         movement_type: 'RECEIVED',
         qty: pendingItem.qty,
-        reference_note: `PDF: ${pendingItem.batch_filename}`,
+        reference_note: `PO: ${pendingItem.batch_filename}`,
       });
 
       await supabase
@@ -457,10 +668,19 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
     e.preventDefault();
     if (!newSku.trim() || !newName.trim()) return;
     setLoading(true);
+    const isKyari = newCompany === 'KYARI';
+    const fMin = Math.max(0, parseInt(newFactoryMin, 10) || 0);
+    const sMin = Math.max(0, parseInt(newStoreMin, 10) || 0);
+
     const { error } = await supabase.from('inventory_products').insert({
+      company: newCompany,
       sku: newSku.trim().toUpperCase(),
       name: newName.trim(),
-      low_stock_threshold: Number(newThreshold) || 10,
+      track_factory: newTrackFactory,
+      track_store: isKyari ? false : newTrackStore,
+      factory_low_threshold: fMin,
+      store_low_threshold: sMin,
+      low_stock_threshold: fMin,
       factory_qty: 0,
       store_qty: 0,
     });
@@ -474,41 +694,15 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
     setLoading(false);
   };
 
-  if (!authenticated) {
-    return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
-        <form
-          onSubmit={handlePinSubmit}
-          className="bg-slate-900 border border-slate-800 rounded-2xl p-8 w-full max-w-sm shadow-2xl text-center"
-        >
-          <div className="w-14 h-14 bg-emerald-600/20 text-emerald-400 rounded-full flex items-center justify-center mx-auto mb-4">
-            <Lock className="w-7 h-7" />
-          </div>
-          <h1 className="text-xl font-bold text-white mb-1">Warehouse Stock Hub</h1>
-          <p className="text-slate-400 text-sm mb-6">Factory &amp; Store Inventory Control</p>
-          <input
-            type="password"
-            maxLength={6}
-            value={pinInput}
-            onChange={(e) => setPinInput(e.target.value)}
-            placeholder="Enter PIN"
-            className="w-full text-center tracking-[0.5em] text-2xl font-bold bg-slate-800 border border-slate-700 text-white rounded-xl py-3 mb-3 focus:outline-none focus:border-emerald-500"
-            autoFocus
-          />
-          {pinError && <p className="text-red-400 text-xs mb-3">{pinError}</p>}
-          <button
-            type="submit"
-            className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-3 rounded-xl transition"
-          >
-            Unlock Inventory
-          </button>
-        </form>
-      </div>
-    );
-  }
-
-  const totalFactoryUnits = products.reduce((acc, p) => acc + p.factory_qty, 0);
-  const totalStoreUnits = products.reduce((acc, p) => acc + p.store_qty, 0);
+  const totalFactoryUnits = products
+    .filter((p) => getCompany(p) === 'NG' && isFactoryTracked(p))
+    .reduce((acc, p) => acc + p.factory_qty, 0);
+  const totalStoreUnits = products
+    .filter((p) => getCompany(p) === 'NG' && isStoreTracked(p))
+    .reduce((acc, p) => acc + p.store_qty, 0);
+  const totalKyariUnits = products
+    .filter((p) => getCompany(p) === 'KYARI')
+    .reduce((acc, p) => acc + p.factory_qty, 0);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -556,29 +750,62 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
                   {outOfStockAlerts.length > 1 ? 's' : ''})
                 </h2>
                 <div className="mt-1.5 flex flex-wrap gap-2">
-                  {outOfStockAlerts.map((item) => (
-                    <span
-                      key={item.id}
-                      className="inline-flex items-center gap-1.5 bg-red-100 text-red-800 text-xs font-medium px-2.5 py-1 rounded-md border border-red-200"
-                    >
-                      <strong>{item.name}</strong>:
-                      {item.factory_qty === 0 && ' Factory (0)'}
-                      {item.factory_qty === 0 && item.store_qty === 0 && ' &'}
-                      {item.store_qty === 0 && ' Store (0)'}
-                    </span>
-                  ))}
+                  {outOfStockAlerts.map((item) => {
+                    const st = getStockStatus(item);
+                    return (
+                      <span
+                        key={item.id}
+                        className="inline-flex items-center gap-1.5 bg-red-100 text-red-800 text-xs font-medium px-2.5 py-1 rounded-md border border-red-200"
+                      >
+                        <strong>{item.name}</strong>:
+                        {st.factoryOOS && ' Factory (0)'}
+                        {st.factoryOOS && st.storeOOS && ' &'}
+                        {st.storeOOS && ' Store (0)'}
+                      </span>
+                    );
+                  })}
                 </div>
               </div>
             </div>
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        {lowStockAlerts.length > 0 && (
+          <div className="bg-amber-50 border-l-4 border-amber-500 p-4 rounded-r-xl shadow-sm">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div className="flex-1">
+                <h2 className="font-bold text-amber-900 text-sm">
+                  Low-Stock Alert ({lowStockAlerts.length} Product
+                  {lowStockAlerts.length > 1 ? 's' : ''})
+                </h2>
+                <div className="mt-1.5 flex flex-wrap gap-2">
+                  {lowStockAlerts.map((item) => {
+                    const st = getStockStatus(item);
+                    return (
+                      <span
+                        key={item.id}
+                        className="inline-flex items-center gap-1.5 bg-amber-100 text-amber-900 text-xs font-medium px-2.5 py-1 rounded-md border border-amber-200"
+                      >
+                        <strong>{item.name}</strong>:
+                        {st.factoryLow && ` Factory (${item.factory_qty} ≤ ${st.fMin})`}
+                        {st.factoryLow && st.storeLow && ' &'}
+                        {st.storeLow && ` Store (${item.store_qty} ≤ ${st.sMin})`}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
             <div>
-              <p className="text-xs font-semibold uppercase text-slate-500">Factory Stock</p>
+              <p className="text-xs font-semibold uppercase text-slate-500">NG Factory Stock</p>
               <p className="text-3xl font-bold text-slate-900 mt-1">{totalFactoryUnits}</p>
-              <p className="text-xs text-slate-400 mt-0.5">Total units at Factory</p>
+              <p className="text-xs text-slate-400 mt-0.5">Naturally Green at Factory</p>
             </div>
             <div className="w-12 h-12 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center">
               <Warehouse className="w-6 h-6" />
@@ -587,9 +814,9 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
 
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
             <div>
-              <p className="text-xs font-semibold uppercase text-slate-500">Store Stock</p>
+              <p className="text-xs font-semibold uppercase text-slate-500">NG Store Stock</p>
               <p className="text-3xl font-bold text-slate-900 mt-1">{totalStoreUnits}</p>
-              <p className="text-xs text-slate-400 mt-0.5">Total units at Store</p>
+              <p className="text-xs text-slate-400 mt-0.5">HSR Store (eNGe)</p>
             </div>
             <div className="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
               <Store className="w-6 h-6" />
@@ -598,8 +825,19 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
 
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
             <div>
+              <p className="text-xs font-semibold uppercase text-slate-500">KYARI Warehouse</p>
+              <p className="text-3xl font-bold text-purple-700 mt-1">{totalKyariUnits}</p>
+              <p className="text-xs text-slate-400 mt-0.5">Warehouse only (Store N/A)</p>
+            </div>
+            <div className="w-12 h-12 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center">
+              <Package className="w-6 h-6" />
+            </div>
+          </div>
+
+          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
+            <div>
               <p className="text-xs font-semibold uppercase text-slate-500">
-                Pending PDF Approvals
+                Pending PO Approvals
               </p>
               <p className="text-3xl font-bold text-blue-600 mt-1">{pendingUploads.length}</p>
               <p className="text-xs text-slate-400 mt-0.5">Awaiting location assignment</p>
@@ -613,7 +851,7 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
         <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
           {[
             { id: 'dashboard', label: '1. Live Stock & Count' },
-            { id: 'upload', label: `2. Upload PDF & Approve (${pendingUploads.length})` },
+            { id: 'upload', label: `2. Upload PO (Photo / PDF) (${pendingUploads.length})` },
             { id: 'dispatch', label: '3. Sales Dispatch (Out)' },
             { id: 'damage', label: '4. Stock Damage' },
             { id: 'ledger', label: '5. 30-Day Movement Log' },
@@ -635,10 +873,32 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
             <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-              <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-3">
+              <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <h2 className="font-bold text-slate-800">Complete Product Inventory</h2>
-                  <span className="text-xs text-slate-500">{products.length} SKUs tracked</span>
+                  <span className="text-xs text-slate-500">
+                    {filteredProducts.length} of {products.length} SKUs
+                  </span>
+                  <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+                    {[
+                      { id: 'ALL', label: 'All' },
+                      { id: 'NG', label: 'Naturally Green / eNGe' },
+                      { id: 'KYARI', label: 'KYARI (Warehouse Only)' },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setCompanyFilter(f.id)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
+                          companyFilter === f.id
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
                 <button
                   onClick={handleClearAllData}
@@ -651,74 +911,164 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
                 <table className="w-full text-sm text-left">
                   <thead className="bg-slate-100 text-slate-600 uppercase text-xs">
                     <tr>
+                      <th className="px-4 py-3">Company</th>
                       <th className="px-4 py-3">SKU</th>
                       <th className="px-4 py-3">Product Name</th>
-                      <th className="px-4 py-3 text-right">Factory Qty</th>
-                      <th className="px-4 py-3 text-right">Store Qty</th>
-                      <th className="px-4 py-3 text-right">Total Count</th>
+                      <th className="px-4 py-3 text-right">Factory Qty (Min)</th>
+                      <th className="px-4 py-3 text-right">Store Qty (Min)</th>
+                      <th className="px-4 py-3 text-right">Total</th>
                       <th className="px-4 py-3">Status</th>
                       <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {products.length === 0 ? (
+                    {filteredProducts.length === 0 ? (
                       <tr>
-                        <td colSpan="7" className="px-4 py-8 text-center text-slate-400">
-                          No products yet. Add your first product below or upload a stock PDF.
+                        <td colSpan="8" className="px-4 py-8 text-center text-slate-400">
+                          No products in this category yet. Add a product below or upload a PO.
                         </td>
                       </tr>
                     ) : (
-                      products.map((p) => {
+                      filteredProducts.map((p) => {
                         const isEditing = editingId === p.id;
-                        const isOOS = p.factory_qty === 0 || p.store_qty === 0;
+                        const comp = getCompany(p);
+                        const st = getStockStatus(p);
 
                         if (isEditing) {
+                          const editIsKyari = editForm.company === 'KYARI';
                           return (
-                            <tr key={p.id} className="bg-emerald-50/70">
-                              <td className="px-3 py-2">
+                            <tr key={p.id} className="bg-emerald-50/70 align-top">
+                              <td className="px-3 py-2.5">
+                                <select
+                                  value={editForm.company}
+                                  onChange={(e) => {
+                                    const nextComp = e.target.value;
+                                    setEditForm({
+                                      ...editForm,
+                                      company: nextComp,
+                                      track_store:
+                                        nextComp === 'KYARI' ? false : editForm.track_store,
+                                    });
+                                  }}
+                                  className="border border-slate-300 rounded px-2 py-1 text-xs font-semibold bg-white"
+                                >
+                                  <option value="NG">NG / eNGe</option>
+                                  <option value="KYARI">KYARI</option>
+                                </select>
+                              </td>
+                              <td className="px-3 py-2.5">
                                 <input
                                   type="text"
                                   value={editForm.sku}
                                   onChange={(e) => setEditForm({ ...editForm, sku: e.target.value })}
-                                  className="w-28 border border-slate-300 rounded px-2 py-1 text-xs font-mono"
+                                  className="w-24 border border-slate-300 rounded px-2 py-1 text-xs font-mono bg-white"
                                 />
                               </td>
-                              <td className="px-3 py-2">
+                              <td className="px-3 py-2.5">
                                 <input
                                   type="text"
                                   value={editForm.name}
                                   onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
-                                  className="w-full min-w-[160px] border border-slate-300 rounded px-2 py-1 text-xs"
+                                  className="w-full min-w-[150px] border border-slate-300 rounded px-2 py-1 text-xs bg-white"
                                 />
                               </td>
-                              <td className="px-3 py-2 text-right">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  value={editForm.factory_qty}
-                                  onChange={(e) =>
-                                    setEditForm({ ...editForm, factory_qty: e.target.value })
-                                  }
-                                  className="w-20 border border-slate-300 rounded px-2 py-1 text-xs text-right font-bold"
-                                />
+                              <td className="px-3 py-2.5 text-right">
+                                <div className="flex flex-col items-end gap-1">
+                                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={editForm.track_factory}
+                                      onChange={(e) =>
+                                        setEditForm({ ...editForm, track_factory: e.target.checked })
+                                      }
+                                    />
+                                    Track Factory
+                                  </label>
+                                  {editForm.track_factory ? (
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        value={editForm.factory_qty}
+                                        onChange={(e) =>
+                                          setEditForm({ ...editForm, factory_qty: e.target.value })
+                                        }
+                                        className="w-16 border border-slate-300 rounded px-1.5 py-1 text-xs text-right font-bold bg-white"
+                                        title="Factory Qty"
+                                      />
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        value={editForm.factory_low_threshold}
+                                        onChange={(e) =>
+                                          setEditForm({
+                                            ...editForm,
+                                            factory_low_threshold: e.target.value,
+                                          })
+                                        }
+                                        className="w-14 border border-amber-300 rounded px-1.5 py-1 text-xs text-right bg-amber-50"
+                                        title="Factory Lowest Limit"
+                                        placeholder="Min"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <span className="text-xs font-semibold text-slate-400">N/A</span>
+                                  )}
+                                </div>
                               </td>
-                              <td className="px-3 py-2 text-right">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  value={editForm.store_qty}
-                                  onChange={(e) =>
-                                    setEditForm({ ...editForm, store_qty: e.target.value })
-                                  }
-                                  className="w-20 border border-slate-300 rounded px-2 py-1 text-xs text-right font-bold"
-                                />
+                              <td className="px-3 py-2.5 text-right">
+                                <div className="flex flex-col items-end gap-1">
+                                  <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      disabled={editIsKyari}
+                                      checked={!editIsKyari && editForm.track_store}
+                                      onChange={(e) =>
+                                        setEditForm({ ...editForm, track_store: e.target.checked })
+                                      }
+                                    />
+                                    {editIsKyari ? 'Store N/A' : 'Track Store'}
+                                  </label>
+                                  {!editIsKyari && editForm.track_store ? (
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        value={editForm.store_qty}
+                                        onChange={(e) =>
+                                          setEditForm({ ...editForm, store_qty: e.target.value })
+                                        }
+                                        className="w-16 border border-slate-300 rounded px-1.5 py-1 text-xs text-right font-bold bg-white"
+                                        title="Store Qty"
+                                      />
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        value={editForm.store_low_threshold}
+                                        onChange={(e) =>
+                                          setEditForm({
+                                            ...editForm,
+                                            store_low_threshold: e.target.value,
+                                          })
+                                        }
+                                        className="w-14 border border-amber-300 rounded px-1.5 py-1 text-xs text-right bg-amber-50"
+                                        title="Store Lowest Limit"
+                                        placeholder="Min"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <span className="text-xs font-semibold text-slate-400">N/A</span>
+                                  )}
+                                </div>
                               </td>
-                              <td className="px-3 py-2 text-right font-bold text-[#02682F]">
-                                {(parseInt(editForm.factory_qty, 10) || 0) +
-                                  (parseInt(editForm.store_qty, 10) || 0)}
+                              <td className="px-3 py-2.5 text-right font-bold text-[#02682F]">
+                                {(editForm.track_factory ? parseInt(editForm.factory_qty, 10) || 0 : 0) +
+                                  (!editIsKyari && editForm.track_store
+                                    ? parseInt(editForm.store_qty, 10) || 0
+                                    : 0)}
                               </td>
-                              <td className="px-3 py-2 text-xs text-slate-500">Editing...</td>
-                              <td className="px-3 py-2 text-right whitespace-nowrap">
+                              <td className="px-3 py-2.5 text-xs text-slate-500">Editing...</td>
+                              <td className="px-3 py-2.5 text-right whitespace-nowrap">
                                 <button
                                   onClick={() => saveEdit(p.id)}
                                   className="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-2.5 py-1 rounded mr-1"
@@ -736,33 +1086,90 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
                           );
                         }
 
+                        const totalCount =
+                          (st.fTracked ? p.factory_qty : 0) + (st.sTracked ? p.store_qty : 0);
+
                         return (
-                          <tr key={p.id} className={isOOS ? 'bg-red-50/50' : 'hover:bg-slate-50'}>
+                          <tr
+                            key={p.id}
+                            className={
+                              st.isOOS
+                                ? 'bg-red-50/50'
+                                : st.isLow
+                                ? 'bg-amber-50/40'
+                                : 'hover:bg-slate-50'
+                            }
+                          >
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              {comp === 'KYARI' ? (
+                                <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-purple-100 text-purple-800">
+                                  KYARI
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-100 text-emerald-800">
+                                  NG / eNGe
+                                </span>
+                              )}
+                            </td>
                             <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-600">
                               {p.sku}
                             </td>
                             <td className="px-4 py-3 font-medium text-slate-900">{p.name}</td>
-                            <td
-                              className={`px-4 py-3 text-right font-bold ${
-                                p.factory_qty === 0 ? 'text-red-600' : 'text-slate-800'
-                              }`}
-                            >
-                              {p.factory_qty}
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                              {st.fTracked ? (
+                                <>
+                                  <span
+                                    className={`font-bold ${
+                                      st.factoryOOS
+                                        ? 'text-red-600'
+                                        : st.factoryLow
+                                        ? 'text-amber-600'
+                                        : 'text-slate-800'
+                                    }`}
+                                  >
+                                    {p.factory_qty}
+                                  </span>
+                                  <span className="text-[11px] text-slate-400 ml-1">
+                                    (min {st.fMin})
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-xs font-semibold text-slate-400">N/A</span>
+                              )}
                             </td>
-                            <td
-                              className={`px-4 py-3 text-right font-bold ${
-                                p.store_qty === 0 ? 'text-red-600' : 'text-slate-800'
-                              }`}
-                            >
-                              {p.store_qty}
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                              {st.sTracked ? (
+                                <>
+                                  <span
+                                    className={`font-bold ${
+                                      st.storeOOS
+                                        ? 'text-red-600'
+                                        : st.storeLow
+                                        ? 'text-amber-600'
+                                        : 'text-slate-800'
+                                    }`}
+                                  >
+                                    {p.store_qty}
+                                  </span>
+                                  <span className="text-[11px] text-slate-400 ml-1">
+                                    (min {st.sMin})
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-xs font-semibold text-slate-400">N/A</span>
+                              )}
                             </td>
                             <td className="px-4 py-3 text-right font-extrabold text-[#02682F]">
-                              {p.factory_qty + p.store_qty}
+                              {totalCount}
                             </td>
-                            <td className="px-4 py-3">
-                              {isOOS ? (
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              {st.isOOS ? (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-700">
                                   OUT OF STOCK
+                                </span>
+                              ) : st.isLow ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
+                                  LOW STOCK
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">
@@ -774,7 +1181,7 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
                               <button
                                 onClick={() => startEdit(p)}
                                 className="inline-flex items-center gap-1 text-blue-600 hover:bg-blue-50 text-xs font-semibold px-2 py-1 rounded mr-1"
-                                title="Edit Product & Stock"
+                                title="Edit Product, Limits & Locations"
                               >
                                 <Pencil className="w-3.5 h-3.5" /> Edit
                               </button>
@@ -797,49 +1204,97 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
 
             <form
               onSubmit={handleAddProduct}
-              className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-wrap items-end gap-3"
+              className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3"
             >
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">SKU Code</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="NG-NEW-1KG"
-                  value={newSku}
-                  onChange={(e) => setNewSku(e.target.value)}
-                  className="border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                />
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Company</label>
+                  <select
+                    value={newCompany}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setNewCompany(val);
+                      if (val === 'KYARI') {
+                        setNewTrackFactory(true);
+                        setNewTrackStore(false);
+                      } else {
+                        setNewTrackStore(true);
+                      }
+                    }}
+                    className="border border-slate-300 rounded-lg px-3 py-2 text-sm font-semibold bg-white"
+                  >
+                    <option value="NG">Naturally Green / eNGe</option>
+                    <option value="KYARI">KYARI (Warehouse Only)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">SKU Code</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder={newCompany === 'KYARI' ? 'KY-NEW' : 'NG-NEW-1KG'}
+                    value={newSku}
+                    onChange={(e) => setNewSku(e.target.value)}
+                    className="w-32 border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </div>
+                <div className="flex-1 min-w-[180px]">
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Product Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Product Name & Weight"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 mb-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newTrackFactory}
+                      onChange={(e) => setNewTrackFactory(e.target.checked)}
+                    />
+                    Factory Min
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    disabled={!newTrackFactory}
+                    value={newFactoryMin}
+                    onChange={(e) => setNewFactoryMin(e.target.value)}
+                    className="w-24 border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-400"
+                  />
+                </div>
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-600 mb-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={newCompany === 'KYARI'}
+                      checked={newCompany !== 'KYARI' && newTrackStore}
+                      onChange={(e) => setNewTrackStore(e.target.checked)}
+                    />
+                    {newCompany === 'KYARI' ? 'Store (N/A)' : 'Store Min'}
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    disabled={newCompany === 'KYARI' || !newTrackStore}
+                    value={newStoreMin}
+                    onChange={(e) => setNewStoreMin(e.target.value)}
+                    className="w-24 border border-slate-300 rounded-lg px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-400"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold px-4 py-2 rounded-lg flex items-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" /> Add Product
+                </button>
               </div>
-              <div className="flex-1 min-w-[200px]">
-                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  Product Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Product Name & Weight"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1">
-                  Alert Threshold
-                </label>
-                <input
-                  type="number"
-                  value={newThreshold}
-                  onChange={(e) => setNewThreshold(e.target.value)}
-                  className="w-24 border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                className="bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold px-4 py-2 rounded-lg flex items-center gap-1.5"
-              >
-                <Plus className="w-4 h-4" /> Add Product
-              </button>
             </form>
           </div>
         )}
@@ -847,27 +1302,58 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
         {activeTab === 'upload' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
-              <h2 className="font-bold text-slate-800 flex items-center gap-2">
-                <FileUp className="w-5 h-5 text-[#02682F]" />
-                Upload Stock Receipt PDF
-              </h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-bold text-slate-800 flex items-center gap-2">
+                  <ImageIcon className="w-5 h-5 text-[#02682F]" />
+                  Upload PO / Invoice (Photo or PDF)
+                </h2>
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold bg-emerald-50 text-[#02682F] border border-emerald-200 px-2 py-0.5 rounded-full">
+                  <Sparkles className="w-3 h-3" /> AI Vision Ready
+                </span>
+              </div>
               <p className="text-xs text-slate-500">
-                Upload a stock update PDF. Parsed items go into the approval queue where you assign
-                whether they were received at the <strong>Factory</strong> or <strong>Store</strong>.
+                Upload a <strong>photo / WhatsApp screenshot (JPG, PNG)</strong> or a{' '}
+                <strong>PDF invoice</strong>. AI extracts the items into the approval queue where
+                you assign them to <strong>Factory</strong> or <strong>Store</strong>.
               </p>
 
               <input
                 type="file"
-                accept="application/pdf"
-                onChange={handlePdfFileChange}
+                accept="image/*,application/pdf"
+                onChange={handleDocumentUpload}
                 className="block w-full text-sm text-slate-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-emerald-50 file:text-[#02682F] hover:file:bg-emerald-100"
               />
 
+              {parsingStatus && (
+                <div className="p-2.5 rounded-lg bg-slate-100 text-xs text-slate-700 font-medium">
+                  {parsingStatus}
+                </div>
+              )}
+
+              {uploadedImagePreview && (
+                <div className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
+                  <img
+                    src={uploadedImagePreview}
+                    alt="Uploaded PO preview"
+                    className="max-h-48 w-full object-contain"
+                  />
+                </div>
+              )}
+
               {pdfPreviewItems.length > 0 && (
                 <div className="space-y-3 pt-2">
-                  <h3 className="text-xs font-bold uppercase text-slate-500">
-                    Extracted Items ({pdfPreviewItems.length}) — Edit if needed
-                  </h3>
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase text-slate-500">
+                      Extracted Items ({pdfPreviewItems.length}) — Edit if needed
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={addBlankExtractedRow}
+                      className="text-xs font-semibold text-[#02682F] hover:underline"
+                    >
+                      + Add Row
+                    </button>
+                  </div>
                   <div className="space-y-2 max-h-64 overflow-y-auto">
                     {pdfPreviewItems.map((item, idx) => (
                       <div key={idx} className="flex items-center gap-2 text-sm">
@@ -878,6 +1364,7 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
                             copy[idx].sku = e.target.value;
                             setPdfPreviewItems(copy);
                           }}
+                          placeholder="SKU"
                           className="w-28 border rounded px-2 py-1 font-mono text-xs"
                         />
                         <input
@@ -887,10 +1374,12 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
                             copy[idx].product_name = e.target.value;
                             setPdfPreviewItems(copy);
                           }}
+                          placeholder="Product Name"
                           className="flex-1 border rounded px-2 py-1 text-xs"
                         />
                         <input
                           type="number"
+                          min="1"
                           value={item.qty}
                           onChange={(e) => {
                             const copy = [...pdfPreviewItems];
@@ -899,6 +1388,14 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
                           }}
                           className="w-20 border rounded px-2 py-1 text-xs text-right font-bold"
                         />
+                        <button
+                          type="button"
+                          onClick={() => removeExtractedRow(idx)}
+                          className="p-1 text-red-500 hover:bg-red-50 rounded"
+                          title="Remove row"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
                       </div>
                     ))}
                   </div>
@@ -906,7 +1403,8 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
                     onClick={handleQueuePdfBatch}
                     className="w-full bg-[#02682F] hover:bg-emerald-800 text-white font-semibold py-2.5 rounded-lg text-sm"
                   >
-                    Send {pdfPreviewItems.length} Items to Approval Queue
+                    Send {pdfPreviewItems.length} Item{pdfPreviewItems.length > 1 ? 's' : ''} to
+                    Approval Queue
                   </button>
                 </div>
               )}
@@ -1241,6 +1739,51 @@ This will ${actionLabel} ${movement.location} stock and delete the log entry.`
           </div>
         )}
       </main>
+      {showUploadCodeModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={confirmUploadWithCode}
+            className="bg-white border border-slate-200 rounded-2xl p-6 w-full max-w-sm shadow-2xl text-center"
+          >
+            <div className="w-12 h-12 bg-emerald-100 text-[#02682F] rounded-full flex items-center justify-center mx-auto mb-3">
+              <Lock className="w-6 h-6" />
+            </div>
+            <h3 className="text-lg font-bold text-slate-900">Confirm Upload</h3>
+            <p className="text-xs text-slate-500 mt-1 mb-4">
+              Enter the 4-digit confirmation code to send {pdfPreviewItems.length} item(s) to the
+              approval queue.
+            </p>
+            <input
+              type="password"
+              maxLength={6}
+              value={uploadCodeInput}
+              onChange={(e) => setUploadCodeInput(e.target.value)}
+              placeholder="Enter Code"
+              className="w-full text-center tracking-[0.5em] text-xl font-bold bg-slate-50 border border-slate-300 text-slate-900 rounded-xl py-2.5 mb-2 focus:outline-none focus:border-[#02682F]"
+              autoFocus
+            />
+            {uploadCodeError && (
+              <p className="text-red-600 text-xs font-medium mb-3">{uploadCodeError}</p>
+            )}
+            <div className="flex gap-2 mt-3">
+              <button
+                type="button"
+                onClick={() => setShowUploadCodeModal(false)}
+                className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold py-2.5 rounded-xl text-sm transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-1 bg-[#02682F] hover:bg-emerald-800 text-white font-semibold py-2.5 rounded-xl text-sm transition"
+              >
+                Confirm Upload
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
+
