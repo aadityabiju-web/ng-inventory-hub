@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 
 const APP_PIN = import.meta.env.VITE_APP_PIN || '4321';
+const CLEAR_DATA_PIN = import.meta.env.VITE_CLEAR_DATA_PIN || '9999';
 
 // Compress large phone photos so they upload fast and stay under Vercel's 4.5MB limit
 function compressImageToBase64(file, maxWidth = 1600, quality = 0.82) {
@@ -125,6 +126,11 @@ export default function App() {
   );
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
+
+  // Separate code modal for the Clear All Data button
+  const [showClearModal, setShowClearModal] = useState(false);
+  const [clearCodeInput, setClearCodeInput] = useState('');
+  const [clearCodeError, setClearCodeError] = useState('');
 
   const [activeTab, setActiveTab] = useState('dashboard');
   const [products, setProducts] = useState([]);
@@ -364,13 +370,23 @@ export default function App() {
     setLoading(false);
   };
 
-  const handleClearAllData = async () => {
-    const first = window.confirm(
-      'WARNING: This will permanently delete ALL products, ALL pending approvals, and ALL movement logs. Continue?'
-    );
-    if (!first) return;
-    const second = window.prompt('Type CLEAR to confirm wiping all warehouse data:');
-    if (second !== 'CLEAR') return;
+  const handleClearAllData = () => {
+    setClearCodeInput('');
+    setClearCodeError('');
+    setShowClearModal(true);
+  };
+
+  const confirmClearAllData = async (e) => {
+    e.preventDefault();
+    if (clearCodeInput.trim() !== CLEAR_DATA_PIN) {
+      setClearCodeError('Incorrect delete code. Data was NOT cleared.');
+      setClearCodeInput('');
+      return;
+    }
+
+    setShowClearModal(false);
+    setClearCodeInput('');
+    setClearCodeError('');
 
     setLoading(true);
     try {
@@ -1767,6 +1783,56 @@ export default function App() {
           </div>
         )}
       </main>
+      {showClearModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={confirmClearAllData}
+            className="bg-white border border-red-200 rounded-2xl p-6 w-full max-w-sm shadow-2xl text-center"
+          >
+            <div className="w-12 h-12 bg-red-100 text-red-600 rounded-full flex items-center justify-center mx-auto mb-3">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <h3 className="text-lg font-bold text-slate-900">Clear All Warehouse Data</h3>
+            <p className="text-xs text-slate-600 mt-1 mb-4">
+              This will permanently delete <strong>ALL products</strong>,{' '}
+              <strong>ALL pending approvals</strong>, and <strong>ALL movement logs</strong>. Enter
+              the separate delete code to confirm.
+            </p>
+            <input
+              type="password"
+              maxLength={10}
+              value={clearCodeInput}
+              onChange={(e) => setClearCodeInput(e.target.value)}
+              placeholder="Enter Delete Code"
+              className="w-full text-center tracking-[0.4em] text-xl font-bold bg-slate-50 border border-slate-300 text-slate-900 rounded-xl py-2.5 mb-2 focus:outline-none focus:border-red-500"
+              autoFocus
+            />
+            {clearCodeError && (
+              <p className="text-red-600 text-xs font-medium mb-3">{clearCodeError}</p>
+            )}
+            <div className="flex gap-2 mt-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowClearModal(false);
+                  setClearCodeInput('');
+                  setClearCodeError('');
+                }}
+                className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold py-2.5 rounded-xl text-sm transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-1 bg-red-600 hover:bg-red-700 text-white font-semibold py-2.5 rounded-xl text-sm transition"
+              >
+                Delete All Data
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
+
