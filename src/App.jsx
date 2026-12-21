@@ -120,10 +120,11 @@ function getStockStatus(p) {
 }
 
 export default function App() {
-  // Upload confirmation code modal state (app is open to everyone; code only required to confirm upload)
-  const [showUploadCodeModal, setShowUploadCodeModal] = useState(false);
-  const [uploadCodeInput, setUploadCodeInput] = useState('');
-  const [uploadCodeError, setUploadCodeError] = useState('');
+  const [authenticated, setAuthenticated] = useState(
+    () => sessionStorage.getItem('ng_inv_auth') === 'true'
+  );
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
 
   const [activeTab, setActiveTab] = useState('dashboard');
   const [products, setProducts] = useState([]);
@@ -168,8 +169,22 @@ export default function App() {
   const [actionNote, setActionNote] = useState('');
 
   useEffect(() => {
-    fetchAllData();
-  }, []);
+    if (authenticated) {
+      fetchAllData();
+    }
+  }, [authenticated]);
+
+  const handlePinSubmit = (e) => {
+    e.preventDefault();
+    if (pinInput.trim() === APP_PIN) {
+      sessionStorage.setItem('ng_inv_auth', 'true');
+      setAuthenticated(true);
+      setPinError('');
+    } else {
+      setPinError('Incorrect PIN. Try again.');
+      setPinInput('');
+    }
+  };
 
   async function fetchAllData() {
     setLoading(true);
@@ -478,7 +493,7 @@ export default function App() {
     setPdfPreviewItems((prev) => prev.filter((_, i) => i !== idx));
   };
 
-  const handleQueuePdfBatch = () => {
+  const handleQueuePdfBatch = async () => {
     const validItems = pdfPreviewItems.filter(
       (it) => it.product_name.trim() && Number(it.qty) > 0
     );
@@ -486,26 +501,6 @@ export default function App() {
       alert('Add at least one valid product and quantity.');
       return;
     }
-    setUploadCodeInput('');
-    setUploadCodeError('');
-    setShowUploadCodeModal(true);
-  };
-
-  const confirmUploadWithCode = async (e) => {
-    e.preventDefault();
-    if (uploadCodeInput.trim() !== APP_PIN) {
-      setUploadCodeError('Incorrect confirmation code. Try again.');
-      setUploadCodeInput('');
-      return;
-    }
-
-    setShowUploadCodeModal(false);
-    setUploadCodeInput('');
-    setUploadCodeError('');
-
-    const validItems = pdfPreviewItems.filter(
-      (it) => it.product_name.trim() && Number(it.qty) > 0
-    );
 
     setLoading(true);
     const rows = validItems.map((item) => ({
@@ -693,6 +688,39 @@ export default function App() {
     }
     setLoading(false);
   };
+
+  if (!authenticated) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+        <form
+          onSubmit={handlePinSubmit}
+          className="bg-slate-900 border border-slate-800 rounded-2xl p-8 w-full max-w-sm shadow-2xl text-center"
+        >
+          <div className="w-14 h-14 bg-emerald-600/20 text-emerald-400 rounded-full flex items-center justify-center mx-auto mb-4">
+            <Lock className="w-7 h-7" />
+          </div>
+          <h1 className="text-xl font-bold text-white mb-1">Warehouse Stock Hub</h1>
+          <p className="text-slate-400 text-sm mb-6">Factory &amp; Store Inventory Control</p>
+          <input
+            type="password"
+            maxLength={6}
+            value={pinInput}
+            onChange={(e) => setPinInput(e.target.value)}
+            placeholder="Enter PIN"
+            className="w-full text-center tracking-[0.5em] text-2xl font-bold bg-slate-800 border border-slate-700 text-white rounded-xl py-3 mb-3 focus:outline-none focus:border-emerald-500"
+            autoFocus
+          />
+          {pinError && <p className="text-red-400 text-xs mb-3">{pinError}</p>}
+          <button
+            type="submit"
+            className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-3 rounded-xl transition"
+          >
+            Unlock Inventory
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   const totalFactoryUnits = products
     .filter((p) => getCompany(p) === 'NG' && isFactoryTracked(p))
@@ -1739,51 +1767,6 @@ export default function App() {
           </div>
         )}
       </main>
-      {showUploadCodeModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={confirmUploadWithCode}
-            className="bg-white border border-slate-200 rounded-2xl p-6 w-full max-w-sm shadow-2xl text-center"
-          >
-            <div className="w-12 h-12 bg-emerald-100 text-[#02682F] rounded-full flex items-center justify-center mx-auto mb-3">
-              <Lock className="w-6 h-6" />
-            </div>
-            <h3 className="text-lg font-bold text-slate-900">Confirm Upload</h3>
-            <p className="text-xs text-slate-500 mt-1 mb-4">
-              Enter the 4-digit confirmation code to send {pdfPreviewItems.length} item(s) to the
-              approval queue.
-            </p>
-            <input
-              type="password"
-              maxLength={6}
-              value={uploadCodeInput}
-              onChange={(e) => setUploadCodeInput(e.target.value)}
-              placeholder="Enter Code"
-              className="w-full text-center tracking-[0.5em] text-xl font-bold bg-slate-50 border border-slate-300 text-slate-900 rounded-xl py-2.5 mb-2 focus:outline-none focus:border-[#02682F]"
-              autoFocus
-            />
-            {uploadCodeError && (
-              <p className="text-red-600 text-xs font-medium mb-3">{uploadCodeError}</p>
-            )}
-            <div className="flex gap-2 mt-3">
-              <button
-                type="button"
-                onClick={() => setShowUploadCodeModal(false)}
-                className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold py-2.5 rounded-xl text-sm transition"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="flex-1 bg-[#02682F] hover:bg-emerald-800 text-white font-semibold py-2.5 rounded-xl text-sm transition"
-              >
-                Confirm Upload
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
     </div>
   );
 }
-
